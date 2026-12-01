@@ -20,6 +20,7 @@ SERVICES=(paperless-consumer paperless-task-queue paperless-scheduler paperless-
 SERVICES_STOPPED=0
 UPDATE_STARTED=0
 CURRENT_BACKUP=""
+ERECHNUNG_ONLY=0
 
 log() {
     printf '%s %s\n' "$(date '+%F %T')" "$*" | tee -a "$LOGFILE"
@@ -192,12 +193,19 @@ CURRENT_VERSION="$(get_version_from_file "$INSTALL_DIR/src/paperless/version.py"
 [[ "$CURRENT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
     fatal "Unbekanntes Versionsformat: $CURRENT_VERSION"
 
-API_JSON="$(curl --fail --location --silent --show-error --retry 3 "$GITHUB_API")" ||
-    fatal "GitHub-Release-API ist nicht erreichbar."
-LATEST_VERSION="$(jq -er '.tag_name | sub("^v"; "")' <<< "$API_JSON")" ||
-    fatal "GitHub-Version konnte nicht ermittelt werden."
-[[ "$LATEST_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
-    fatal "Unerwartetes GitHub-Versionsformat: $LATEST_VERSION"
+# Die GitHub-Version wird für die Paperless-Optionen benötigt.
+# Ein Fehler beim Abruf soll Option 5 (nur E-Rechnung) nicht blockieren.
+LATEST_VERSION="nicht ermittelbar"
+if API_JSON="$(curl --fail --location --silent --show-error --retry 3 "$GITHUB_API" 2>/dev/null)"; then
+    API_VERSION="$(jq -er '.tag_name | sub("^v"; "")' <<< "$API_JSON" 2>/dev/null || true)"
+    if [[ "$API_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        LATEST_VERSION="$API_VERSION"
+    else
+        log "WARNUNG: GitHub-Version konnte nicht zuverlässig ermittelt werden."
+    fi
+else
+    log "WARNUNG: GitHub-Release-API ist nicht erreichbar. Paperless-Updates sind daher nicht verfügbar; Option 5 bleibt nutzbar."
+fi
 
 # PostgreSQL-Verbindung vor dem Menü prüfen.
 sudo -u postgres psql -p "$DB_PORT" -d "$DB_NAME" -Atqc 'SELECT 1' >/dev/null ||
@@ -244,16 +252,21 @@ printf '%s\n' '     GitHub-Version installieren, sofern kein Downgrade.'
 printf '\n'
 printf '%s\n' '  4) Abbrechen'
 printf '\n'
+printf '%s\n' '  5) Nur E-Rechnung-Erweiterung aktualisieren'
+printf '%s\n' '     Paperless-ngx bleibt unverändert.'
+printf '\n'
 while true; do
-    read -r -p 'Ihre Auswahl [1-4]: ' CHOICE || exit 0
+    read -r -p 'Ihre Auswahl [1-5]: ' CHOICE || exit 0
     case "$CHOICE" in
-        1|2|3|4) break ;;
-        *) printf 'Ungültige Eingabe. Bitte 1, 2, 3 oder 4 eingeben.\n' ;;
+        1|2|3|4|5) break ;;
+        *) printf 'Ungültige Eingabe. Bitte 1, 2, 3, 4 oder 5 eingeben.\n' ;;
     esac
 done
 
 case "$CHOICE" in
     1)
+        [[ "$LATEST_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+            fatal "GitHub-Version ist nicht verfügbar. Normales Paperless-Update kann nicht geprüft werden."
         if version_compare "$LATEST_VERSION" "$CURRENT_VERSION"; then
             cmp=0
         else
@@ -274,6 +287,8 @@ case "$CHOICE" in
         ACTION_NAME="Reparatur"
         ;;
     3)
+        [[ "$LATEST_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+            fatal "GitHub-Version ist nicht verfügbar. Erzwungenes Paperless-Update kann nicht geprüft werden."
         if version_compare "$LATEST_VERSION" "$CURRENT_VERSION"; then
             cmp=0
         else
@@ -286,37 +301,46 @@ case "$CHOICE" in
         ACTION_NAME="Erzwungenes Update"
         ;;
     4) exit 0 ;;
+    5)
+        ERECHNUNG_ONLY=1
+        TARGET_VERSION="$CURRENT_VERSION"
+        ACTION_NAME="Nur E-Rechnung-Erweiterung aktualisieren"
+        ;;
     *) exit 0 ;;
 esac
 
-log "Aktion: $ACTION_NAME | Installiert: $CURRENT_VERSION | Ziel: $TARGET_VERSION"
+log "Aktion: $ACTION_NAME | Paperless-Version: $CURRENT_VERSION"
 
-# Release vollständig herunterladen und prüfen, bevor die Installation angefasst wird.
-ARCHIVE="$TMP_DIR/paperless-ngx-v${TARGET_VERSION}.tar.xz"
-DOWNLOAD_URL="https://github.com/paperless-ngx/paperless-ngx/releases/download/v${TARGET_VERSION}/paperless-ngx-v${TARGET_VERSION}.tar.xz"
-log "Lade Release $TARGET_VERSION herunter."
-curl --fail --location --silent --show-error --retry 3 "$DOWNLOAD_URL" -o "$ARCHIVE" ||
-    fatal "Release-Download fehlgeschlagen: $DOWNLOAD_URL"
-[[ -s "$ARCHIVE" ]] || fatal "Heruntergeladenes Archiv ist leer."
-xz -t "$ARCHIVE" || fatal "Das heruntergeladene Archiv besteht den xz-Integritätstest nicht."
-tar -tf "$ARCHIVE" > "$TMP_DIR/archive.list" || fatal "Archiv kann nicht aufgelistet werden."
+if [[ "$ERECHNUNG_ONLY" -eq 0 ]]; then
+    log "Zielversion Paperless-ngx: $TARGET_VERSION"
 
-if awk 'BEGIN{bad=0} /^\// {bad=1} /(^|\/)\.\.(\/|$)/ {bad=1} END{exit bad?0:1}' "$TMP_DIR/archive.list"; then
-    fatal "Das Release-Archiv enthält unzulässige Pfade."
+    # Release vollständig herunterladen und prüfen, bevor die Installation angefasst wird.
+    ARCHIVE="$TMP_DIR/paperless-ngx-v${TARGET_VERSION}.tar.xz"
+    DOWNLOAD_URL="https://github.com/paperless-ngx/paperless-ngx/releases/download/v${TARGET_VERSION}/paperless-ngx-v${TARGET_VERSION}.tar.xz"
+    log "Lade Release $TARGET_VERSION herunter."
+    curl --fail --location --silent --show-error --retry 3 "$DOWNLOAD_URL" -o "$ARCHIVE" ||
+        fatal "Release-Download fehlgeschlagen: $DOWNLOAD_URL"
+    [[ -s "$ARCHIVE" ]] || fatal "Heruntergeladenes Archiv ist leer."
+    xz -t "$ARCHIVE" || fatal "Das heruntergeladene Archiv besteht den xz-Integritätstest nicht."
+    tar -tf "$ARCHIVE" > "$TMP_DIR/archive.list" || fatal "Archiv kann nicht aufgelistet werden."
+
+    if awk 'BEGIN{bad=0} /^\// {bad=1} /(^|\/)\.\.(\/|$)/ {bad=1} END{exit bad?0:1}' "$TMP_DIR/archive.list"; then
+        fatal "Das Release-Archiv enthält unzulässige Pfade."
+    fi
+
+    mkdir "$TMP_DIR/extract"
+    tar --no-same-owner -xf "$ARCHIVE" -C "$TMP_DIR/extract"
+    mapfile -t TOP_DIRS < <(find "$TMP_DIR/extract" -mindepth 1 -maxdepth 1 -type d -print)
+    [[ "${#TOP_DIRS[@]}" -eq 1 ]] ||
+        fatal "Im Archiv wurde nicht genau ein Release-Hauptverzeichnis gefunden."
+    NEW_SOURCE="${TOP_DIRS[0]}"
+    [[ -f "$NEW_SOURCE/src/paperless/version.py" && -f "$NEW_SOURCE/requirements.txt" ]] ||
+        fatal "Das entpackte Release hat nicht die erwartete Paperless-Struktur."
+    ARCHIVE_VERSION="$(get_version_from_file "$NEW_SOURCE/src/paperless/version.py")" ||
+        fatal "Version im Release-Archiv konnte nicht ermittelt werden."
+    [[ "$ARCHIVE_VERSION" == "$TARGET_VERSION" ]] ||
+        fatal "Versionsabweichung: angefordert $TARGET_VERSION, Archiv enthält $ARCHIVE_VERSION."
 fi
-
-mkdir "$TMP_DIR/extract"
-tar --no-same-owner -xf "$ARCHIVE" -C "$TMP_DIR/extract"
-mapfile -t TOP_DIRS < <(find "$TMP_DIR/extract" -mindepth 1 -maxdepth 1 -type d -print)
-[[ "${#TOP_DIRS[@]}" -eq 1 ]] ||
-    fatal "Im Archiv wurde nicht genau ein Release-Hauptverzeichnis gefunden."
-NEW_SOURCE="${TOP_DIRS[0]}"
-[[ -f "$NEW_SOURCE/src/paperless/version.py" && -f "$NEW_SOURCE/requirements.txt" ]] ||
-    fatal "Das entpackte Release hat nicht die erwartete Paperless-Struktur."
-ARCHIVE_VERSION="$(get_version_from_file "$NEW_SOURCE/src/paperless/version.py")" ||
-    fatal "Version im Release-Archiv konnte nicht ermittelt werden."
-[[ "$ARCHIVE_VERSION" == "$TARGET_VERSION" ]] ||
-    fatal "Versionsabweichung: angefordert $TARGET_VERSION, Archiv enthält $ARCHIVE_VERSION."
 
 # Backup zunächst unter einem ausdrücklich unvollständigen Namen erstellen.
 # Erst nach sämtlichen Prüfungen wird es atomar als vollständiges Backup veröffentlicht.
@@ -387,6 +411,57 @@ log "Backup erstellt und geprüft: $CURRENT_BACKUP"
 # Erst nach erfolgreicher Erstellung und Prüfung des neuen Backups auf 3 begrenzen.
 prune_old_backups
 
+# Sonderpfad: ausschließlich die E-Rechnung-Erweiterung aktualisieren.
+# Paperless-Programmdateien und Datenbank bleiben dabei unangetastet.
+if [[ "$ERECHNUNG_ONLY" -eq 1 ]]; then
+    UPDATE_STARTED=1
+
+    ERECHNUNG_INFO_BEFORE="$(run_as_paperless "$VENV_DIR/bin/python" -m pip show paperless-ngx-erechnung 2>/dev/null)" ||
+        fatal "paperless-ngx-erechnung ist im Virtualenv nicht installiert. Backup: $CURRENT_BACKUP"
+    ERECHNUNG_VERSION_BEFORE="$(awk '/^Version: / {print $2}' <<< "$ERECHNUNG_INFO_BEFORE")"
+    [[ -n "$ERECHNUNG_VERSION_BEFORE" ]] ||
+        fatal "Installierte Version der E-Rechnung-Erweiterung konnte nicht ermittelt werden. Backup: $CURRENT_BACKUP"
+
+    log "Aktualisiere E-Rechnung-Erweiterung (bisherige Version: $ERECHNUNG_VERSION_BEFORE)."
+    run_as_paperless "$VENV_DIR/bin/python" -m pip install --upgrade paperless-ngx-erechnung 2>&1 | tee -a "$LOGFILE" ||
+        fatal "E-Rechnung-Erweiterung konnte nicht aktualisiert werden. Backup: $CURRENT_BACKUP"
+
+    ERECHNUNG_INFO_AFTER="$(run_as_paperless "$VENV_DIR/bin/python" -m pip show paperless-ngx-erechnung 2>/dev/null)" ||
+        fatal "Aktualisierte E-Rechnung-Erweiterung konnte nicht überprüft werden. Backup: $CURRENT_BACKUP"
+    ERECHNUNG_VERSION_AFTER="$(awk '/^Version: / {print $2}' <<< "$ERECHNUNG_INFO_AFTER")"
+    [[ -n "$ERECHNUNG_VERSION_AFTER" ]] ||
+        fatal "Neue Version der E-Rechnung-Erweiterung konnte nicht ermittelt werden. Backup: $CURRENT_BACKUP"
+
+    log "E-Rechnung-Erweiterung: $ERECHNUNG_VERSION_BEFORE -> $ERECHNUNG_VERSION_AFTER"
+    log "Starte Paperless-Dienste."
+    start_services ||
+        fatal "Mindestens ein Paperless-Dienst konnte nicht gestartet werden. Backup: $CURRENT_BACKUP"
+
+    FAILED_SERVICES=()
+    for service in "${SERVICES[@]}"; do
+        systemctl is-active --quiet "$service" || FAILED_SERVICES+=("$service")
+    done
+    if [[ "${#FAILED_SERVICES[@]}" -gt 0 ]]; then
+        fatal "Folgende Dienste laufen nicht: ${FAILED_SERVICES[*]}. Backup: $CURRENT_BACKUP"
+    fi
+
+    SERVICES_STOPPED=0
+    log "ERFOLG: E-Rechnung-Erweiterung aktualisiert ($ERECHNUNG_VERSION_BEFORE -> $ERECHNUNG_VERSION_AFTER). Paperless-ngx blieb auf Version $CURRENT_VERSION."
+    log "Backup aufbewahrt unter: $CURRENT_BACKUP"
+
+    printf '\n'
+    printf '%s\n' '========================================'
+    printf '%s\n' '     E-RECHNUNG UPDATE ERFOLGREICH'
+    printf '%s\n' '========================================'
+    printf 'Paperless-ngx-Version : %s (unverändert)\n' "$CURRENT_VERSION"
+    printf 'E-Rechnung vorher     : %s\n' "$ERECHNUNG_VERSION_BEFORE"
+    printf 'E-Rechnung nachher    : %s\n' "$ERECHNUNG_VERSION_AFTER"
+    printf '%s\n' 'Alle vier Paperless-Dienste laufen.'
+    printf 'Backup                : %s\n' "$CURRENT_BACKUP"
+    printf '\n'
+    exit 0
+fi
+
 # Ab hier wurden Änderungen an der Installation begonnen. Bei Fehlern bleiben
 # alle Paperless-Dienste gestoppt, damit kein Mischzustand gestartet wird.
 UPDATE_STARTED=1
@@ -429,6 +504,10 @@ run_as_paperless "$VENV_DIR/bin/python" -m pip install --upgrade pip setuptools 
 log "Installiere Paperless-Python-Abhängigkeiten."
 run_as_paperless "$VENV_DIR/bin/python" -m pip install --upgrade -r "$INSTALL_DIR/requirements.txt" 2>&1 | tee -a "$LOGFILE" ||
     fatal "Python-Abhängigkeiten konnten nicht installiert werden. Backup: $CURRENT_BACKUP"
+
+log "Aktualisiere die E-Rechnung-Erweiterung."
+run_as_paperless "$VENV_DIR/bin/python" -m pip install --upgrade paperless-ngx-erechnung 2>&1 | tee -a "$LOGFILE" ||
+    fatal "E-Rechnung-Erweiterung konnte nicht aktualisiert werden. Backup: $CURRENT_BACKUP"
 
 log "Führe Datenbankmigrationen aus."
 run_as_paperless "$VENV_DIR/bin/python" "$INSTALL_DIR/src/manage.py" migrate --noinput ||
